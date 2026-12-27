@@ -1,0 +1,1011 @@
+---
+title: "What Can Language Models Do? An IFEval Analysis"
+subtitle: "SDS 4210 Final Project (Option B)"
+author: "Jincan Li, Xianyi Chai, Qizhou Xie"
+date: "2026-11-24"
+output:
+  pdf_document:
+    toc: true
+    number_sections: true
+    fig_caption: true
+header-includes:
+  - \usepackage{booktabs}
+  - \usepackage{float}
+  - \floatplacement{figure}{H}
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = FALSE,
+                      fig.align = "center", dpi = 200, fig.pos = "H")
+suppressPackageStartupMessages({
+  library(ggplot2)
+  library(mclust)
+  library(knitr)
+  library(kableExtra)
+  library(ggrepel)
+  library(ranger)
+})
+set.seed(20261125)
+data_dir <- if (file.exists(file.path("data", "openeval_ifeval_only_binary_matrix.csv"))) "data" else "."
+# optional: the four OpenEval response files (Parquet); the response-text extraction in the Appendix runs only if they are present
+has_parquet <- length(list.files(pattern = "^ifeval-.*\\.parquet$")) == 4 && requireNamespace("arrow", quietly = TRUE)
+B_boot   <- 2000   # bootstrap replicates for model comparisons
+B_stab   <- 200    # bootstrap replicates for cluster stability
+n_focus  <- 15     # number of top models shown in the detailed comparisons
+theme_set(theme_minimal(base_size = 9))
+# run code with a fixed seed WITHOUT disturbing the global random-number stream
+# (so adding permutation tests does not change any other random result in this document)
+with_seed <- function(seed, expr) {
+  old <- if (exists(".Random.seed", envir = globalenv())) get(".Random.seed", envir = globalenv()) else NULL
+  on.exit(if (!is.null(old)) assign(".Random.seed", old, envir = globalenv()), add = TRUE)
+  set.seed(seed)
+  expr
+}
+
+pct  <- function(x, d = 1) sprintf(paste0("%.", d, "f%%"), 100 * x)
+fmt2 <- function(x) formatC(x, format = "f", digits = 2)
+pp_lab <- function(v) ifelse(round(100 * v) == 0, "0", sprintf("%+.0f", 100 * v))
+tbl <- function(df, ...) {
+  kable_styling(kable(df, format = "latex", booktabs = TRUE, linesep = "", ...),
+                latex_options = c("hold_position", "scale_down"))
+}
+```
+
+This document contains the complete, reproducible analysis for the project. Sections 1--2 define the analysis sample and quantify how reliable the overall ranking is (paired bootstrap, ranking stability and permutation tests with FDR control); Sections 3--5 describe strengths and weaknesses by instruction family, principal components and Gaussian-mixture clusters; Section 6 studies prompt difficulty (including a predictive model evaluated on held-out prompts); Section 7 gives practical recommendations, an analysis of failure cases and the limitations.
+
+# Data and analysis sample
+
+```{r load}
+mat  <- read.csv(file.path(data_dir, "openeval_ifeval_only_binary_matrix.csv"),
+                 check.names = FALSE, stringsAsFactors = FALSE)
+meta <- read.csv(file.path(data_dir, "openeval_item_instruction_metadata_long.csv"),
+                 stringsAsFactors = FALSE)
+
+models <- mat$model_name
+X <- as.matrix(mat[, setdiff(names(mat), "model_name")])
+storage.mode(X) <- "double"
+rownames(X) <- models
+items <- colnames(X)
+n <- nrow(X); p <- ncol(X)
+
+fam_n <- tapply(meta$item_id, meta$instruction_family, function(v) length(unique(v)))
+fams  <- names(sort(fam_n, decreasing = TRUE))
+
+# coverage checks
+n_missing   <- sum(is.na(X))
+n_dup_model <- sum(duplicated(models))
+items_meta  <- unique(meta$item_id)
+n_unmatched <- length(setdiff(items, items_meta)) + length(setdiff(items_meta, items))
+
+# number of instructions per prompt and prompt-by-family membership matrix
+n_instr <- tapply(meta$instruction_id, meta$item_id, length)[items]
+M <- sapply(fams, function(f) items %in% meta$item_id[meta$instruction_family == f])
+storage.mode(M) <- "double"
+rownames(M) <- items
+n_fams_per_prompt <- rowSums(M)
+```
+
+**Sources.** The binary matrix contains archived IFEval scores from OpenEval (Hugging Face); the metadata file contains the prompt text and the instruction identifiers from Google's IFEval dataset. Each row of the matrix is one model (or one model *configuration*) and each column is one IFEval prompt; an entry is 1 if the model's response satisfied **every** instruction checked in that prompt (strict prompt-level success) and 0 otherwise.
+
+**Outcome.** Our primary outcome is strict prompt-level success. The data contain only prompt-level scores, so instruction-level outcomes are *not* available: when a prompt with three instructions fails we do not know which instruction was violated, and we never infer instruction-level success from a prompt-level score.
+
+**Coverage.** The matrix has `r n` model rows and `r p` prompts. There are `r n_missing` missing entries, `r n_dup_model` duplicated model names, and `r n_unmatched` prompts that could not be matched between the matrix and the metadata, so every model is evaluated on exactly the same `r p` prompts and all comparisons below are fully paired. Because there are no missing evaluations, we never have to decide how to treat missing results (had there been any, they would have been excluded, not counted as failures). Each model appears once, so there are no repeated runs to average.
+
+**Model versions and configurations.** We keep the full version string of every model (e.g. `gpt-4o-2024-08-06` and `gpt-4o-2024-11-20` are separate rows). Distinct evaluation configurations of the same base model -- e.g. `claude-opus-4-20250514` vs `claude-opus-4-20250514-thinking-10k`, or `granite-4.0-micro` vs `granite-4.0-micro-with-guardian` -- are treated as separate models, because the configuration changes the response being scored.
+
+**Analysis sample.** All `r n` models are used for the descriptive ranking, PCA and clustering, since the matrix is complete and these methods benefit from the full spread of abilities. For detailed pairwise comparisons and the instruction-type heat map we focus on the **top `r n_focus` models by overall strict success**, the set a practitioner choosing a model would actually be deciding between; showing all `r n` models in those displays would be unreadable.
+
+```{r prompt-structure}
+tab_instr <- table(n_instr)
+fam_tab <- data.frame(
+  Family = fams,
+  Prompts = as.integer(fam_n[fams]),
+  Instructions = as.integer(table(meta$instruction_family)[fams]),
+  `Share of prompts` = pct(as.numeric(fam_n[fams]) / p),
+  check.names = FALSE
+)
+tbl(fam_tab,
+      caption = "Instruction families in IFEval. A prompt containing several families is counted once in each.")
+```
+
+Of the `r p` prompts, `r tab_instr["1"]` contain one instruction, `r tab_instr["2"]` contain two and `r tab_instr["3"]` contain three (`r nrow(meta)` instructions in total, `r length(unique(meta$instruction_id))` distinct instruction types grouped into `r length(fams)` families). `r sum(n_fams_per_prompt > 1)` prompts (`r pct(mean(n_fams_per_prompt > 1))`) involve more than one family, so the family groups in Table 1 **overlap**: their prompt counts sum to `r sum(fam_n)`, more than `r p`. A family-level success rate in this report therefore means "success on *prompts that contain* an instruction of this family", which also requires satisfying any other instructions in those prompts. It is not the success rate on that individual instruction.
+
+# Overall reliability
+
+## Strict prompt-level success
+
+```{r overall}
+succ <- rowMeans(X)
+ord  <- order(succ, decreasing = TRUE)
+focus <- models[ord[1:n_focus]]
+leader <- focus[1]
+
+# paired bootstrap: resample prompt IDs, keep every model's result on each drawn prompt
+boot_idx  <- replicate(B_boot, sample.int(p, p, replace = TRUE), simplify = FALSE)
+boot_succ <- t(vapply(boot_idx, function(i) rowMeans(X[, i, drop = FALSE]), numeric(n)))
+colnames(boot_succ) <- models
+
+ci <- apply(boot_succ, 2, quantile, c(0.025, 0.975))
+boot_rank <- t(apply(-boot_succ, 1, rank, ties.method = "min"))
+p_top1 <- colMeans(boot_rank == 1)
+p_top3 <- colMeans(boot_rank <= 3)
+rank_ci <- apply(boot_rank, 2, quantile, c(0.025, 0.975))
+```
+
+The overall strict success rate ranges from `r pct(min(succ))` (`r models[which.min(succ)]`) to `r pct(max(succ))` (`r leader`), with a median of `r pct(median(succ))` across the `r n` models. Figure 1 shows the full ranking with 95% bootstrap confidence intervals.
+
+**Uncertainty.** To quantify uncertainty we use a *paired* bootstrap: in each of `r B_boot` replicates we resample the `r p` prompt IDs with replacement and recompute every model's success rate on the same resampled prompts. Resampling prompts (rather than individual model–prompt cells) keeps the strong correlation between models -- a hard prompt is hard for everyone -- which is what makes paired differences much more precise than the marginal intervals suggest. The intervals describe uncertainty about performance on prompts *like* those in IFEval; they do not account for run-to-run sampling variability of the models, since only one run per model is available.
+
+```{r fig-overall, fig.height=9.3, fig.width=7, fig.cap="Strict prompt-level success for all models, with 95\\% paired-bootstrap intervals (resampling prompts). The top models used in later comparisons are highlighted."}
+df_all <- data.frame(model = models, succ = succ, lo = ci[1, ], hi = ci[2, ],
+                     focus = models %in% focus)
+df_all$model <- factor(df_all$model, levels = models[rev(ord)])
+ggplot(df_all, aes(succ, model, colour = focus)) +
+  geom_errorbar(aes(xmin = lo, xmax = hi), orientation = "y", width = 0, linewidth = 0.4) +
+  geom_point(size = 1) +
+  scale_colour_manual(values = c(`TRUE` = "#C0392B", `FALSE` = "grey40"),
+                      labels = c(`TRUE` = paste("Top", n_focus), `FALSE` = "Other"),
+                      name = NULL) +
+  scale_x_continuous(labels = scales::percent, limits = c(0, 1)) +
+  labs(x = "Strict prompt-level success", y = NULL) +
+  theme(axis.text.y = element_text(size = 5), legend.position = "top")
+```
+
+```{r top-table}
+top_tab <- data.frame(
+  Rank = 1:n_focus,
+  Model = focus,
+  Success = pct(succ[focus]),
+  `95% CI` = sprintf("[%s, %s]", pct(ci[1, focus]), pct(ci[2, focus])),
+  `Rank 95% CI` = sprintf("%d--%d", rank_ci[1, focus], rank_ci[2, focus]),
+  `P(rank 1)` = fmt2(p_top1[focus]),
+  `P(top 3)` = fmt2(p_top3[focus]),
+  check.names = FALSE, row.names = NULL
+)
+tbl(top_tab, align = "rlrcccc",
+      caption = paste0("Top ", n_focus, " models by strict prompt-level success (n = ", p,
+                       " shared prompts). Intervals and rank probabilities from ", B_boot,
+                       " paired bootstrap replicates."))
+```
+
+`r leader` is the clear leader: it ranks first in `r pct(p_top1[leader], 0)` of bootstrap replicates. Below the leader, however, the ordering is much less certain. Rank intervals for most of the top `r n_focus` models span several positions, and the confidence intervals of neighbouring models overlap heavily.
+
+## Paired comparisons with the leader
+
+```{r paired}
+others <- focus[-1]
+diff_boot <- boot_succ[, leader] - boot_succ[, others, drop = FALSE]
+obs_diff  <- succ[leader] - succ[others]
+p_boot <- apply(diff_boot, 2, function(d) min(1, 2 * min(mean(d <= 0), mean(d >= 0))))
+# exact McNemar test on the discordant prompts (a classical paired alternative)
+mcn <- sapply(others, function(m) {
+  b <- sum(X[leader, ] == 1 & X[m, ] == 0); c <- sum(X[leader, ] == 0 & X[m, ] == 1)
+  c(b = b, c = c, p = binom.test(b, b + c)$p.value)
+})
+# paired sign-flip permutation test on the discordant prompts, with Benjamini-Hochberg FDR control
+signflip <- function(a, b, R = 20000) {
+  d <- a - b; d <- d[d != 0]
+  if (length(d) == 0) return(c(p = 1, a_only = 0, b_only = 0))
+  S <- matrix(sample(c(-1, 1), R * length(d), replace = TRUE), nrow = R)
+  stat <- abs(S %*% d)
+  c(p = (1 + sum(stat >= abs(sum(d)) - 1e-9)) / (R + 1), a_only = sum(d > 0), b_only = sum(d < 0))
+}
+perm_lead <- with_seed(20261213, t(sapply(others, function(m) signflip(X[leader, ], X[m, ]))))
+q_lead <- p.adjust(perm_lead[, "p"], "BH")
+fmt_q <- function(q) ifelse(q < 0.001, "<0.001", formatC(q, format = "g", digits = 2))
+pair_tab <- data.frame(
+  Model = others,
+  `Diff. (pp)` = sprintf("%.1f", 100 * obs_diff),
+  `95% CI (pp)` = sprintf("[%.1f, %.1f]", 100 * apply(diff_boot, 2, quantile, 0.025),
+                          100 * apply(diff_boot, 2, quantile, 0.975)),
+  `Leader only` = mcn["b", ], `Other only` = mcn["c", ],
+  `Bootstrap p` = formatC(pmax(p_boot, 1 / B_boot), format = "g", digits = 2),
+  `Holm-adj. p` = formatC(p.adjust(pmax(p_boot, 1 / B_boot), "holm"), format = "g", digits = 2),
+  `Perm. FDR q` = fmt_q(q_lead),
+  check.names = FALSE, row.names = NULL
+)
+n_sig <- sum(p.adjust(pmax(p_boot, 1 / B_boot), "holm") < 0.05)
+tbl(pair_tab, align = "lrcrrrrr",
+      caption = paste0("Paired comparison of ", leader, " with each other top-", n_focus,
+                       " model. Difference in strict success (percentage points), paired-bootstrap CI and p-value, ",
+                       "number of discordant prompts (passed by only one of the two models), and the Benjamini-Hochberg ",
+                       "adjusted p-value (q) of a paired sign-flip permutation test."))
+```
+
+```{r runner-up}
+# how separable are the runners-up from each other? paired CI for #2 vs #4
+d24 <- boot_succ[, focus[2]] - boot_succ[, focus[4]]
+d24_ci <- quantile(d24, c(.025, .975))
+```
+
+Table 3 compares the leader with each of the other top models on the same prompts. Because every model answered the same prompts, the comparison only depends on the *discordant* prompts -- those passed by one model and failed by the other. Even the closest contender passes only `r mcn["c", 1]` prompts that the leader fails, while the leader passes `r mcn["b", 1]` that it fails. After a Holm correction for the `r length(others)` comparisons, the leader is significantly better than `r n_sig` of the `r length(others)` other top models. (The bootstrap p-value has a floor of 1/`r B_boot`; exact McNemar tests on the discordant counts lead to the same conclusions, and so does the permutation test described below: `r sum(q_lead < 0.05)` of the `r length(others)` comparisons have an FDR-adjusted q below 0.05, see the last column of Table 3.)
+
+The picture is very different *among* the runners-up. For example, the paired difference between #2 (`r focus[2]`) and #4 (`r focus[4]`) is `r sprintf("%.1f", 100 * (succ[focus[2]] - succ[focus[4]]))` percentage points with a 95% interval of [`r sprintf("%.1f", 100 * d24_ci[1])`, `r sprintf("%.1f", 100 * d24_ci[2])`], which includes zero. Models ranked 2--4, and again models ranked 5--8, form groups whose internal order is not determined by this benchmark.
+
+**Many comparisons.** With `r n` models there are `r choose(n, 2)` possible pairs. At the 5% level we would expect roughly `r round(0.05 * choose(n, 2))` "significant" pairs by chance alone if no differences existed, so we restrict formal testing to the pre-specified question "is the leader better than each top contender?" and control the family-wise error rate with Holm's method. Rankings further down the list should be read as descriptive.
+
+## Ranking stability
+
+```{r qx-boot-extra}
+# ranking-stability summaries built on the paired bootstrap above (boot_succ, boot_rank, rank_ci)
+obs_rank <- rank(-succ, ties.method = "min")
+sp_boot  <- apply(boot_rank, 1, function(r) cor(obs_rank, r, method = "spearman"))
+top5  <- ord[1:5]; top10 <- ord[1:10]
+top5_exact    <- mean(apply(boot_rank, 1, function(r) setequal(order(r)[1:5], top5)))
+top5_overlap  <- mean(apply(boot_rank, 1, function(r) length(intersect(order(r)[1:5], top5))))
+top10_overlap <- mean(apply(boot_rank, 1, function(r) length(intersect(order(r)[1:10], top10))))
+rank_w  <- (rank_ci[2, ] - rank_ci[1, ])[ord]
+adj_sep <- sapply(seq_len(n - 1), function(a) {
+  unname(quantile(boot_succ[, ord[a]] - boot_succ[, ord[a + 1]], 0.025) > 0)
+})
+```
+
+The ranking is stable globally but fragile locally. The Spearman correlation between the observed ranking and each bootstrap ranking has median `r sprintf("%.3f", median(sp_boot))` (2.5th percentile `r sprintf("%.3f", quantile(sp_boot, .025))`), so the overall order of the 122 models is reproducible. Close to the top, however, it is not: the median 95% rank interval spans `r median(rank_w[1:n_focus])` positions among the top `r n_focus` models and `r median(rank_w)` positions across all `r n` models, and only `r sum(adj_sep)` of the `r n - 1` adjacent pairs in the ranking have a bootstrap difference interval that excludes zero. The exact top-5 set is recovered in only `r pct(top5_exact)` of the bootstrap replicates (on average `r sprintf("%.1f", top5_overlap)` of the 5 models; `r sprintf("%.1f", top10_overlap)` of the top 10). The benchmark therefore identifies a clear winner and a tiered structure, not a strict order.
+
+## Permutation tests with FDR correction
+
+Besides the bootstrap we use **permutation tests**, which make no distributional assumptions and fit the paired design. We ran three sets of tests. (i) The leader against each other top-`r n_focus` model (last column of Table 3). (ii) Adjacent models within the top `r n_focus` (`r n_focus - 1` tests). (iii) For each top model and each instruction family, whether the model's success on prompts containing that family differs from its own overall success rate (Section 3). For (i) and (ii) we use a paired sign-flip test: only prompts on which the two models disagree carry information, and under the null each such prompt is equally likely to favour either model, so we flip the sign of every discordant prompt at random 20,000 times and compare the permuted totals with the observed one (two-sided; this agrees with the exact McNemar test). Within each set of tests we control the false discovery rate with the Benjamini--Hochberg procedure. FDR control limits the expected share of false discoveries among the findings; it does not control the chance of any false positive. Sets (i) and (ii) were pre-specified; set (iii) is exploratory.
+
+```{r qx-adjacent}
+res_ii <- with_seed(20261214, t(sapply(seq_len(n_focus - 1), function(a) signflip(X[focus[a], ], X[focus[a + 1], ]))))
+adj <- data.frame(rank = seq_len(n_focus - 1), m1 = focus[-n_focus], m2 = focus[-1],
+                  diff_pp = 100 * (succ[focus[-n_focus]] - succ[focus[-1]]),
+                  p = res_ii[, "p"], q = p.adjust(res_ii[, "p"], "BH"),
+                  a_only = res_ii[, "a_only"], b_only = res_ii[, "b_only"])
+```
+
+The leader is significantly better than `r sum(q_lead < 0.05)` of the `r length(others)` other top models (largest q `r fmt_q(max(q_lead))`). Among neighbouring models the picture is different: only `r sum(adj$q < 0.05)` of the `r nrow(adj)` adjacent comparisons is significant at the 5% FDR level (`r paste(sprintf("#%d vs #%d, q = %s", adj$rank[adj$q < 0.05], adj$rank[adj$q < 0.05] + 1, fmt_q(adj$q[adj$q < 0.05])), collapse = "; ")`), and the smallest q among the others is `r fmt2(min(adj$q[adj$q >= 0.05]))`. For example, `r focus[6]` and `r focus[7]` both score `r pct(succ[focus[6]])` and disagree on `r adj$a_only[6]` and `r adj$b_only[6]` prompts in the two directions.
+
+# Strengths and weaknesses by instruction family
+
+```{r family}
+fam_rate <- function(Xs, Ms) sweep(Xs %*% Ms, 2, colSums(Ms), "/")
+FR <- fam_rate(X, M)                      # n models x families
+fam_mean <- colMeans(FR)
+
+# family-level bootstrap on the same resampled prompt sets
+fam_winner_prob <- matrix(0, n_focus, length(fams), dimnames = list(focus, fams))
+for (b in seq_len(B_boot)) {
+  i <- boot_idx[[b]]
+  fr <- fam_rate(X[focus, i, drop = FALSE], M[i, , drop = FALSE])
+  w <- apply(fr, 2, function(v) which(v == max(v)))
+  for (j in seq_along(fams)) fam_winner_prob[w[[j]], j] <- fam_winner_prob[w[[j]], j] + 1 / length(w[[j]])
+}
+fam_winner_prob <- fam_winner_prob / B_boot
+```
+
+```{r fig-heat, fig.height=5.2, fig.width=7.5, fig.cap="Strict success on prompts containing each instruction family (top models). Columns are labelled with the number of prompts behind each cell; rows are ordered by overall success. Because prompts can contain several families, the columns overlap."}
+hm <- expand.grid(model = focus, family = fams, stringsAsFactors = FALSE)
+hm$rate <- FR[cbind(hm$model, hm$family)]
+hm$model  <- factor(hm$model, levels = rev(focus))
+fam_lab <- setNames(sprintf("%s\n(n=%d)", fams, fam_n[fams]), fams)
+hm$family <- factor(hm$family, levels = fams, labels = fam_lab[fams])
+ggplot(hm, aes(family, model, fill = rate)) +
+  geom_tile(colour = "white") +
+  geom_text(aes(label = sprintf("%.0f", 100 * rate)), size = 2.4) +
+  scale_fill_gradient(low = "#F7FBFF", high = "#08519C", labels = scales::percent,
+                      name = "Success") +
+  labs(x = NULL, y = NULL) +
+  theme(axis.text.x = element_text(angle = 35, hjust = 1, size = 7),
+        panel.grid = element_blank())
+```
+
+Figure 2 shows that difficulty varies a lot by family. Averaged over all `r n` models, success is highest on prompts with **`r names(which.max(fam_mean))`** instructions (`r pct(max(fam_mean))`) and lowest on prompts with **`r names(which.min(fam_mean))`** instructions (`r pct(min(fam_mean))`). Part of these differences reflects prompt composition rather than the instruction itself: families that tend to co-occur with other instructions inherit the difficulty of those other instructions, and `combination` prompts are by construction multi-part.
+
+```{r fig-rel, fig.height=5.2, fig.width=7.5, fig.cap="Relative strengths: family-level success minus the model's own overall success (percentage points). Blue cells are relative strengths, red cells relative weaknesses. This removes the general ability level and highlights the shape of each model's profile."}
+rel <- FR[focus, ] - succ[focus]
+hm2 <- expand.grid(model = focus, family = fams, stringsAsFactors = FALSE)
+hm2$rel <- rel[cbind(hm2$model, hm2$family)]
+hm2$model  <- factor(hm2$model, levels = rev(focus))
+hm2$family <- factor(hm2$family, levels = fams, labels = fam_lab[fams])
+lim <- max(abs(hm2$rel))
+ggplot(hm2, aes(family, model, fill = rel)) +
+  geom_tile(colour = "white") +
+  geom_text(aes(label = pp_lab(rel)), size = 2.4) +
+  scale_fill_gradient2(low = "#B2182B", mid = "white", high = "#2166AC",
+                       limits = c(-lim, lim), labels = function(x) sprintf("%+.0f", 100 * x),
+                       name = "pp vs.\noverall") +
+  labs(x = NULL, y = NULL) +
+  theme(axis.text.x = element_text(angle = 35, hjust = 1, size = 7),
+        panel.grid = element_blank())
+```
+
+```{r leader-table}
+fam_best <- sapply(fams, function(f) focus[which.max(FR[focus, f])])
+lead_tab <- data.frame(
+  Family = fams,
+  Prompts = as.integer(fam_n[fams]),
+  `Best model (top 15)` = fam_best,
+  `Best rate` = pct(sapply(fams, function(f) FR[fam_best[f], f])),
+  `P(best)` = fmt2(sapply(fams, function(f) fam_winner_prob[fam_best[f], f])),
+  `Overall leader rate` = pct(FR[leader, fams]),
+  `P(leader best)` = fmt2(fam_winner_prob[leader, fams]),
+  check.names = FALSE, row.names = NULL
+)
+names(lead_tab)[3] <- paste0("Best model (top ", n_focus, ")")
+n_lead <- sum(fam_best == leader)
+nl <- fams[fam_best != leader]
+gap_prompts <- round((FR[cbind(fam_best[nl], nl)] - FR[leader, nl]) * fam_n[nl])
+cell_txt <- function(o) paste(sprintf("%s on %s (%+.0f pp)", rownames(rel)[row(rel)[o]],
+                                      colnames(rel)[col(rel)[o]], 100 * rel[o]), collapse = ", ")
+worst_txt <- cell_txt(order(rel)[1:3])
+best_txt  <- paste0("the largest relative strengths are ", cell_txt(order(-rel)[1:3]),
+                    "; note that these strengths come from small families, where a few prompts move the rate a lot")
+tbl(lead_tab, align = "lrlrrrr",
+      caption = paste0("Does the overall leader also lead within each family? P(best) is the share of bootstrap replicates in which the model has the highest family-level success among the top ", n_focus, " (ties split)."))
+```
+
+**Does the overall leader lead within each type?** `r leader` has the highest observed success in `r n_lead` of the `r length(fams)` families (Table 4). Where another model is nominally ahead, the bootstrap probability that it is truly best is usually far from 1, because several families contain only a few dozen prompts and differences of one or two prompts change the winner. Figure 3 is more informative than the winner table: it shows which families pull each model up or down relative to its own average. The largest relative weaknesses among the top models are `r worst_txt`. In contrast, `r best_txt`. These family-level differences are descriptive; with `r n_focus` models and `r length(fams)` families (`r n_focus * length(fams)` cells) some apparent strengths are expected by chance.
+
+**Which relative weaknesses are statistically distinguishable?** For each of the `r n_focus` top models and each family we test whether the family success rate differs from the model's own overall rate. The null hypothesis is that the family's prompts are a random subset (of the same size) of the model's `r p` prompts; the p-value compares the observed difference with 10,000 random subsets, and the `r n_focus * length(fams)` p-values are adjusted by Benjamini--Hochberg.
+
+```{r qx-fam}
+fam_perm <- function(x, R = 10000) {
+  cs <- t(replicate(R, cumsum(x[sample.int(length(x))])))     # R x p cumulative sums of shuffled outcomes
+  sapply(fams, function(f) {
+    nf  <- sum(M[, f]); obs <- mean(x[M[, f] == 1]) - mean(x)
+    nul <- cs[, nf] / nf - mean(x)
+    (1 + sum(abs(nul) >= abs(obs) - 1e-12)) / (R + 1)
+  })
+}
+qx_fam <- with_seed(20261215, do.call(rbind, lapply(focus, function(m) {
+  x <- X[m, ]
+  data.frame(model = m, family = fams, n = as.integer(fam_n[fams]),
+             rel_pp = sapply(fams, function(f) 100 * (mean(x[M[, f] == 1]) - mean(x))),
+             p = fam_perm(x), row.names = NULL)
+})))
+qx_fam$q <- p.adjust(qx_fam$p, "BH")
+fam_sig <- qx_fam[qx_fam$q < 0.05, ]
+fam_sig <- fam_sig[order(fam_sig$family, fam_sig$rel_pp), ]
+fam_sig_txt <- tapply(sprintf("%s (%+.1f pp)", fam_sig$model, fam_sig$rel_pp), fam_sig$family, paste, collapse = ", ")
+```
+
+`r sum(qx_fam$p < 0.05)` of the `r nrow(qx_fam)` cells have a raw p-value below 0.05, against about `r round(0.05 * nrow(qx_fam))` expected by chance, and `r nrow(fam_sig)` remain significant after FDR control. `r if (all(fam_sig$rel_pp < 0)) "All of them are weaknesses (the family rate is below the model's own overall rate): " else "They are: "``r paste(sprintf("%s -- %s", names(fam_sig_txt), fam_sig_txt), collapse = "; ")`. `r if (!any(fam_sig$rel_pp > 0)) "No cell shows a significant strength." else ""` Even the leader scores `r pct(FR[leader, "change_case"])` on change_case prompts against `r pct(succ[leader])` overall. Because overlapping families share prompts, a weakness on one family partly reflects the other instructions in those prompts, and the 135 cells remain exploratory.
+
+# Principal component analysis of performance profiles
+
+```{r pca}
+keep <- apply(X, 2, var) > 0
+pca  <- prcomp(X[, keep], center = TRUE, scale. = FALSE)
+ve   <- pca$sdev^2 / sum(pca$sdev^2)
+S    <- pca$x
+r_pc1 <- cor(S[, 1], succ)
+if (r_pc1 < 0) { S[, 1] <- -S[, 1]; pca$rotation[, 1] <- -pca$rotation[, 1]; r_pc1 <- -r_pc1 }
+
+# relate PC2 to the relative family profile
+cor_pc2_fam <- sapply(fams, function(f) cor(S[, 2], FR[, f] - succ))
+pc2_fams <- names(sort(cor_pc2_fam))[1:2]
+pc2_hi <- head(models[order(-S[, 2])], 5)
+pc2_lo <- head(models[order(S[, 2])], 5)
+```
+
+To see whether models differ in *what* they are good at, and not only in *how good* they are, we apply principal component analysis (PCA) to the `r n` x `r sum(keep)` binary success matrix (prompts as variables, centered, not scaled; `r sum(!keep)` prompts with identical outcomes for all models are dropped). PCA finds orthogonal directions in prompt space that capture the most variation between models.
+
+```{r fig-pca, fig.height=3.2, fig.width=7.5, fig.cap="Left: share of variance explained by the first 10 principal components. Right: PC1 score against overall strict success."}
+op <- par(mfrow = c(1, 2), mar = c(4, 4, 1, 1), cex = 0.7)
+barplot(ve[1:10], names.arg = paste0("PC", 1:10), las = 2, col = "#4393C3",
+        ylab = "Proportion of variance")
+plot(succ, S[, 1], pch = 19, cex = 0.6, xlab = "Overall strict success", ylab = "PC1 score")
+par(op)
+```
+
+PC1 explains `r pct(ve[1])` of the variance and is almost perfectly correlated with overall success (r = `r sprintf("%.3f", r_pc1)`): the dominant axis of variation is a **general instruction-following ability** factor. PC2 explains `r pct(ve[2])` and PC3 `r pct(ve[3])`; beyond that the components decay slowly and look like noise from individual prompts. PC2 is the first axis that describes the *shape* of a model's profile once overall ability is accounted for. Table 5 correlates PC2 scores with each model's relative family success (family rate minus overall rate). PC2 is strongly negatively correlated with relative success on **`r pc2_fams[1]`** (r = `r sprintf("%.2f", cor_pc2_fam[pc2_fams[1]])`) and **`r pc2_fams[2]`** (r = `r sprintf("%.2f", cor_pc2_fam[pc2_fams[2]])`) prompts: models with high PC2 scores do much worse on these two families than their overall level would predict. The models with the highest PC2 scores are `r paste(pc2_hi, collapse = ", ")`, whereas the lowest scores belong to `r paste(pc2_lo, collapse = ", ")`. So the second axis of variation is not about how good a model is overall but about whether it reliably follows requests to write **entirely in upper/lower case** and **in a specified language**.
+
+```{r pc2-table}
+pc2_tab <- data.frame(Family = fams,
+                      `Prompts` = as.integer(fam_n[fams]),
+                      `cor(PC2, relative success)` = sprintf("%.2f", cor_pc2_fam),
+                      check.names = FALSE, row.names = NULL)
+pc2_tab <- pc2_tab[order(cor_pc2_fam), ]
+tbl(pc2_tab, row.names = FALSE, align = "lrr",
+      caption = "Interpreting PC2: correlation across the 122 models between PC2 score and relative family success (family-level success minus overall success).")
+```
+
+# Clustering models with a Gaussian mixture model
+
+```{r gmm}
+d <- 3   # number of PCs used for clustering (see scree plot)
+Z <- S[, 1:d]
+gmm <- Mclust(Z, G = 5, verbose = FALSE)
+K   <- gmm$G
+cl  <- gmm$classification
+
+# relabel clusters from strongest (1) to weakest (K) by mean success
+cl_order <- order(tapply(succ, cl, mean), decreasing = TRUE)
+cl <- match(cl, cl_order)
+names(cl) <- models
+
+# baselines with the same number of groups
+km <- kmeans(Z, centers = K, nstart = 50)$cluster
+succ_bins <- cut(rank(-succ, ties.method = "first"), breaks = K, labels = FALSE)
+ari_km   <- adjustedRandIndex(cl, km)
+ari_bins <- adjustedRandIndex(cl, succ_bins)
+
+# GMM on PC1 only (ability only) for comparison
+gmm1 <- Mclust(S[, 1], G = 1:9, verbose = FALSE)
+
+# stability: resample prompts, redo PCA and GMM with the same K and covariance model
+stab <- replicate(B_stab, {
+  i <- sample.int(p, p, replace = TRUE)
+  Xb <- X[, i]; Xb <- Xb[, apply(Xb, 2, var) > 0]
+  Sb <- prcomp(Xb)$x[, 1:d]
+  fb <- Mclust(Sb, G = K, modelNames = gmm$modelName, verbose = FALSE)
+  if (is.null(fb)) NA else adjustedRandIndex(cl, fb$classification)
+})
+```
+
+PCA suggests the models occupy a low-dimensional space, so we cluster them with a **Gaussian mixture model** (GMM) fitted to the first `r d` PC scores, which together explain `r pct(sum(ve[1:d]))` of the variance. A GMM assumes each cluster is a multivariate normal distribution with its own mean and covariance; it is fitted by the EM algorithm, and we fix the number of clusters at five and let `mclust` choose the covariance structure by BIC. Unlike k-means, a GMM allows elongated clusters of different sizes and gives each model a posterior probability of cluster membership.
+
+The fixed **K = `r K`** clustering uses covariance model `r gmm$modelName`. Using only PC1 and allowing one to nine clusters, BIC selects `r gmm1$G` clusters; this is not a like-for-like test of the fixed five-cluster solution.
+
+```{r fig-gmm, fig.height=4.2, fig.width=7.5, fig.cap="Models in the space of the first two principal components, coloured by GMM cluster (1 = strongest). Labels mark the top three models and the most typical model (lowest posterior uncertainty) of each cluster; point size shows membership certainty."}
+dfp <- data.frame(PC1 = S[, 1], PC2 = S[, 2], cluster = factor(cl), model = models,
+                  unc = gmm$uncertainty)
+# label the top 3 models plus the most typical (lowest-uncertainty, highest-success) model of each cluster
+lab_set <- unique(c(focus[1:3], sapply(1:K, function(k) {
+  mk <- models[cl == k]; mk[order(gmm$uncertainty[match(mk, models)], -succ[mk])][1]
+})))
+dfp$lab <- ifelse(dfp$model %in% lab_set, dfp$model, "")
+ggplot(dfp, aes(PC1, PC2, colour = cluster)) +
+  geom_point(aes(size = 1 - unc), alpha = 0.85) +
+  geom_text_repel(aes(label = lab), size = 2.2, colour = "grey20", min.segment.length = 0,
+                  box.padding = 0.5, max.overlaps = Inf, seed = 1, show.legend = FALSE) +
+  scale_size_continuous(range = c(0.8, 2.5), guide = "none") +
+  scale_colour_brewer(palette = "Dark2", name = "GMM cluster") +
+  labs(x = sprintf("PC1 (%.1f%%)", 100 * ve[1]), y = sprintf("PC2 (%.1f%%)", 100 * ve[2]))
+```
+
+```{r cluster-table}
+cl_tab <- data.frame(
+  Cluster = 1:K,
+  Models = as.integer(table(factor(cl, levels = 1:K))),
+  `Mean success` = pct(tapply(succ, cl, mean)),
+  `Success range` = sprintf("%s--%s", pct(tapply(succ, cl, min), 0), pct(tapply(succ, cl, max), 0)),
+  `Example models` = sapply(1:K, function(k) {
+    mk <- models[cl == k]; paste(head(mk[order(-succ[mk])], 3), collapse = ", ")
+  }),
+  check.names = FALSE
+)
+tbl(cl_tab, align = "rrrcl",
+      caption = "GMM clusters (ordered from strongest to weakest).")
+```
+
+```{r fig-cluster-profile, fig.height=3, fig.width=7.5, fig.cap="Relative family profile of each GMM cluster: mean of (family-level success minus overall success) over the models in the cluster, in percentage points. Clusters with similar overall success can have very different profiles."}
+rel_all <- FR - succ
+cp <- t(sapply(1:K, function(k) colMeans(rel_all[cl == k, , drop = FALSE])))
+dfc <- data.frame(cluster = factor(rep(1:K, times = length(fams)), levels = K:1),
+                  family = factor(rep(fams, each = K), levels = fams),
+                  rel = as.vector(cp))
+limc <- max(abs(dfc$rel))
+ggplot(dfc, aes(family, cluster, fill = rel)) +
+  geom_tile(colour = "white") +
+  geom_text(aes(label = pp_lab(rel)), size = 2.6) +
+  scale_fill_gradient2(low = "#B2182B", mid = "white", high = "#2166AC",
+                       limits = c(-limc, limc), labels = function(x) sprintf("%+.0f", 100 * x),
+                       name = "pp vs.\noverall") +
+  labs(x = NULL, y = "GMM cluster") +
+  theme(axis.text.x = element_text(angle = 30, hjust = 1), panel.grid = element_blank())
+```
+
+```{r cluster-interp}
+cc_rel   <- cp[, "change_case"]; lang_rel <- cp[, "language"]
+weak_cl  <- which(cc_rel < -0.3)                    # clusters with a severe case-formatting gap
+cl_succ  <- tapply(succ, cl, mean)
+# cluster with similar overall level but no such gap
+strong_cl <- setdiff(which(abs(cl_succ - mean(cl_succ[weak_cl])) < 0.1 & cc_rel > -0.2), weak_cl)
+ex_weak  <- intersect(c("gpt-5-2025-08-07", "claude-sonnet-4-5-20250929", "gemini-2.5-pro-preview-03-25",
+                        "o3-2025-04-16", "gpt-5.4-2026-03-05"), models[cl %in% weak_cl])
+```
+
+**What the clusters capture.** Cluster 1 collects the most reliable models and the bottom clusters collect older or small models with low success everywhere, so part of the partition is an ability ordering. But Figure 6 shows that the GMM also separates models by *profile*. Cluster`r if (length(weak_cl) > 1) "s" else ""` `r paste(weak_cl, collapse = " and ")` (`r sum(cl %in% weak_cl)` models, including `r paste(ex_weak, collapse = ", ")`) succeed on change_case prompts `r paste(sprintf("%.0f", -100 * cc_rel[weak_cl]), collapse = " and ")` percentage points less often than on prompts overall, and on language prompts `r paste(sprintf("%.0f", -100 * lang_rel[weak_cl]), collapse = " and ")` points less often. `r if (length(strong_cl) > 0) paste0("By contrast, cluster ", paste(strong_cl, collapse = " and "), " has a similar overall success rate (", paste(pct(cl_succ[strong_cl], 0), collapse = ", "), ", vs. ", paste(pct(cl_succ[weak_cl], 0), collapse = " and "), " for clusters ", paste(weak_cl, collapse = " and "), ") but only a small gap on these families. ") else ""`This is the PC2 pattern from Section 4: a large group of otherwise capable models systematically fail requests such as "your entire response should be in English and in all capital letters" or a request to answer only in Hindi, while handling formatting and keyword constraints well.
+
+**Comparison with simple baselines.** We compare the GMM with (i) k-means on the same `r d` PC scores with the same K, and (ii) a naive grouping that cuts the overall success ranking into `r K` equal-sized bins, i.e. a pure ability tiering. The adjusted Rand index (ARI; 1 = identical partitions, 0 = chance agreement) between the GMM and k-means is `r fmt2(ari_km)`, so the two clustering methods broadly agree. The ARI between the GMM and the success bins is only `r fmt2(ari_bins)`: the GMM partition is clearly *not* just a re-statement of the overall ranking, which supports the claim that models differ in strengths and weaknesses, not only in level.
+
+**Stability.** We re-ran the whole pipeline (PCA + GMM with K = `r K`) on `r B_stab` bootstrap resamples of the prompts. The median ARI between the original and the resampled clustering is `r fmt2(median(stab, na.rm = TRUE))` (interquartile range `r fmt2(quantile(stab, .25, na.rm = TRUE))`--`r fmt2(quantile(stab, .75, na.rm = TRUE))`). The grouping is therefore moderately stable: the broad structure (a top tier, case/language-weak groups, a weak tier) is reproducible, but models near cluster boundaries (small points in Figure 5, i.e. high posterior uncertainty) switch clusters, so the exact membership of an individual model should not be over-interpreted. `r sum(gmm$uncertainty > 0.2)` models have a posterior membership uncertainty above 0.2.
+
+# Prompt difficulty
+
+This section asks which requirements, and which combinations of requirements, are associated with failure. Everything here is an *association*: prompts differ in topic, length and wording as well as in the requirements they contain, and the requirements were not randomly assigned, so none of these comparisons are causal.
+
+## One requirement versus several
+
+```{r diff-n}
+n_req  <- as.numeric(n_instr)
+ps     <- colMeans(X)                      # share of the 122 models passing each prompt
+grp    <- factor(pmin(n_req, 3), levels = 1:3)
+single <- n_req == 1
+
+nreq_tab <- data.frame(
+  Requirements = levels(grp),
+  Prompts = as.integer(table(grp)),
+  `All models` = pct(tapply(ps, grp, mean)),
+  `Top 15` = pct(tapply(colMeans(X[focus, ]), grp, mean)),
+  Leader = pct(tapply(X[leader, ], grp, mean)),
+  check.names = FALSE
+)
+names(nreq_tab)[4] <- paste("Top", n_focus)
+
+s_one   <- rowMeans(X[, single])
+s_multi <- rowMeans(X[, !single])
+d_model <- s_one - s_multi
+# paired bootstrap over prompts for the average (over models) single-minus-multi gap
+boot_gap <- vapply(boot_idx, function(i) {
+  si <- single[i]
+  mean(rowMeans(X[, i[si], drop = FALSE]) - rowMeans(X[, i[!si], drop = FALSE]))
+}, numeric(1))
+gap_ci <- quantile(boot_gap, c(.025, .975))
+boot_gap_lead <- vapply(boot_idx, function(i) {
+  si <- single[i]; mean(X[leader, i[si]]) - mean(X[leader, i[!si]])
+}, numeric(1))
+gap_lead_ci <- quantile(boot_gap_lead, c(.025, .975))
+
+tbl(nreq_tab, align = "lrrrr",
+    caption = "Strict success by the number of requirements in the prompt (mean over models).")
+```
+
+```{r fig-nreq-bar, fig.height=3.2, fig.width=5, fig.cap="Mean strict success (over all models) by the number of requirements in the prompt."}
+rates <- 100 * tapply(ps, grp, mean)
+barplot(rates, names.arg = c("1", "2", "3"), col = "#427B98", border = NA, ylim = c(0, 100),
+        xlab = "Number of requirements in the prompt", ylab = "Strict success rate (%)")
+```
+
+Success falls steadily as requirements are added (Table 7 and Figure 7). Averaged over models, success is `r pct(mean(s_one))` on the `r sum(single)` one-requirement prompts and `r pct(mean(s_multi))` on the `r sum(!single)` prompts with two or three requirements, a gap of `r sprintf("%.1f", 100 * mean(d_model))` percentage points (paired bootstrap 95% CI `r sprintf("%.1f", 100 * gap_ci[1])` to `r sprintf("%.1f", 100 * gap_ci[2])`). `r sum(d_model > 0)` of the `r n` models do better on single-requirement prompts. The gap shrinks for strong models (Figure 8): for the leader it is `r sprintf("%.1f", 100 * d_model[leader])` points (95% CI `r sprintf("%.1f", 100 * gap_lead_ci[1])` to `r sprintf("%.1f", 100 * gap_lead_ci[2])`).
+
+If each requirement were satisfied independently with probability $q$, a prompt with $k$ requirements would pass with probability $q^k$, so some drop is expected purely mechanically. The comparison is also confounded with *which* requirements appear, because single- and multi-requirement prompts do not contain the same mix of instruction types. The regression in Section 6.4 separates these effects.
+
+```{r fig-nreq, fig.height=3.4, fig.width=5.5, fig.cap="Each point is a model: strict success on one-requirement prompts against success on prompts with two or three requirements. Points below the dashed diagonal do worse on multi-requirement prompts. Colours are the GMM clusters from Section 5."}
+dfn <- data.frame(one = s_one, multi = s_multi, cluster = factor(cl[models]))
+ggplot(dfn, aes(one, multi, colour = cluster)) +
+  geom_abline(linetype = 2, colour = "grey50") +
+  geom_point(size = 1.4, alpha = 0.85) +
+  scale_colour_brewer(palette = "Dark2", name = "GMM cluster") +
+  scale_x_continuous(labels = scales::percent, limits = c(0, 1)) +
+  scale_y_continuous(labels = scales::percent, limits = c(0, 1)) +
+  coord_equal() +
+  labs(x = paste0("One requirement (n = ", sum(single), ")"),
+       y = paste0("2-3 requirements (n = ", sum(!single), ")"))
+```
+
+## Which requirements are hard?
+
+```{r instr-types}
+ids <- sort(unique(meta$instruction_id))
+I <- sapply(ids, function(i) as.numeric(items %in% meta$item_id[meta$instruction_id == i]))
+rownames(I) <- items
+it <- data.frame(
+  id = ids,
+  n_single = colSums(I[single, ]),
+  s_single = colSums(I[single, ] * ps[single]) / colSums(I[single, ]),
+  n_all = colSums(I),
+  s_all = colSums(I * ps) / colSums(I)
+)
+it <- it[order(it$s_single), ]
+hard3 <- head(it$id, 3); easy2 <- tail(it$id, 2)
+```
+
+For prompts that contain **only one** requirement, prompt-level success *is* success on that requirement, so single-requirement prompts give a clean, instruction-level view of difficulty. We therefore report, for each of the `r length(ids)` instruction types, (i) success on single-requirement prompts containing only that instruction and (ii) success on *all* prompts containing it (Figure 9). Measure (ii) is usually lower because it also needs every other requirement in the prompt to pass, and it should not be read as success on that instruction.
+
+```{r fig-instr, fig.height=5, fig.width=7.5, fig.cap="Success (mean over all 122 models) by instruction type. Filled points: prompts containing only that instruction, i.e. instruction-level success. Open points: all prompts containing the instruction (prompt-level success, which also depends on co-occurring requirements). Numbers give the prompts behind each estimate (single / all)."}
+dfi <- rbind(data.frame(id = it$id, rate = it$s_single, what = "Only this requirement"),
+             data.frame(id = it$id, rate = it$s_all, what = "Any prompt containing it"))
+dfi$id <- factor(dfi$id, levels = rev(it$id))
+labs_n <- setNames(sprintf("%s  (%d / %d)", it$id, it$n_single, it$n_all), it$id)
+ggplot(dfi, aes(rate, id, shape = what)) +
+  geom_line(aes(group = id), colour = "grey70") +
+  geom_point(size = 1.8, colour = "#08519C") +
+  scale_shape_manual(values = c(`Only this requirement` = 16, `Any prompt containing it` = 1), name = NULL) +
+  scale_y_discrete(labels = labs_n) +
+  scale_x_continuous(labels = scales::percent, limits = c(0, 1)) +
+  labs(x = "Mean strict success across models", y = NULL) +
+  theme(legend.position = "top", axis.text.y = element_text(size = 6.5))
+```
+
+The hardest instructions in isolation are `r paste(sprintf("%s (%s, n = %d)", hard3, pct(it$s_single[match(hard3, it$id)], 0), it$n_single[match(hard3, it$id)]), collapse = ", ")`. These require exact control over the surface form of the *whole* response: a single word in the wrong case fails an all-caps or all-lowercase requirement, and counting how often a letter appears is hard for models that process text as tokens rather than individual letters. The easiest are `r paste(sprintf("%s (%s)", easy2, pct(it$s_single[match(easy2, it$id)], 0)), collapse = " and ")`. Each instruction type has only `r min(it$n_single)`--`r max(it$n_single)` single-requirement prompts, so these rates are noisy and differences of a few points between neighbouring types are not meaningful.
+
+## Which combinations are hard?
+
+```{r pairs}
+two <- items[n_req == 2]
+pair_of <- sapply(two, function(it2) {
+  f <- sort(unique(meta$instruction_family[meta$item_id == it2]))
+  if (length(f) == 2) paste(f, collapse = " + ") else NA_character_
+})
+pair_of <- pair_of[!is.na(pair_of)]
+# per-model success on single-requirement prompts of each family
+S1 <- sapply(fams, function(f) rowMeans(X[, single & M[, f] == 1, drop = FALSE]))
+pair_n <- sort(table(pair_of), decreasing = TRUE)
+pair_n <- pair_n[pair_n >= 8]
+pair_tab <- do.call(rbind, lapply(names(pair_n), function(pr) {
+  f <- strsplit(pr, " \\+ ")[[1]]
+  cols <- names(pair_of)[pair_of == pr]
+  obs <- mean(X[, cols])
+  expd <- mean(S1[, f[1]] * S1[, f[2]])
+  data.frame(Combination = pr, Prompts = length(cols), Observed = obs, Expected = expd)
+}))
+pair_tab$Ratio <- pair_tab$Observed / pair_tab$Expected
+pair_tab <- pair_tab[order(pair_tab$Observed), ]
+pair_show <- transform(pair_tab, Observed = pct(Observed), Expected = pct(Expected),
+                       Ratio = sprintf("%.2f", Ratio))
+tbl(pair_show, row.names = FALSE, align = "lrrrr",
+    caption = "Two-requirement prompts by family combination (combinations with at least 8 prompts). Observed: mean strict success over models. Expected: mean over models of the product of the model's success on single-requirement prompts of each family, i.e. what independence would predict.")
+worst_pair <- pair_tab$Combination[1]
+```
+
+Table 8 looks at prompts with exactly two requirements from different families. The hardest common combination is **`r worst_pair`** (`r pct(pair_tab$Observed[1])` success on `r pair_tab$Prompts[1]` prompts); combinations involving change_case are hard mostly because change_case is hard on its own. Comparing observed success with the independence prediction, the ratio ranges from `r sprintf("%.2f", min(pair_tab$Ratio))` to `r sprintf("%.2f", max(pair_tab$Ratio))`. Ratios near 1 mean that the combination is about as hard as its parts multiplied together; we do not see consistent evidence that combining requirements is systematically harder than the parts imply, but each row rests on only `r min(pair_tab$Prompts)`--`r max(pair_tab$Prompts)` prompts, and the single-requirement prompts used for the "expected" column differ in topic from the combined prompts.
+
+## A predictive model for prompt difficulty
+
+```{r cv-logit}
+# long format: one row per (model, prompt)
+mi <- rep(seq_len(n), times = p); pi_ <- rep(seq_len(p), each = n)
+id_nm <- make.names(ids)
+long <- data.frame(y = as.vector(X), model = factor(models[mi]), n_req = n_req[pi_])
+words <- tapply(meta$prompt, meta$item_id, function(x) length(strsplit(x[1], "\\s+")[[1]]))[items]
+long$log_words <- log(as.numeric(words))[pi_]
+long <- cbind(long, setNames(as.data.frame(I[pi_, ]), id_nm))
+
+# model-specific family profile, estimated on training prompts only (no leakage):
+# shrunken logit of the model's success on training prompts of each family minus its overall logit
+profile_feats <- function(train_cols) {
+  Xt <- X[, train_cols, drop = FALSE]; Mt <- M[train_cols, , drop = FALSE]
+  base <- qlogis((rowSums(Xt) + 0.5) / (ncol(Xt) + 1))
+  sapply(fams, function(f) qlogis((Xt %*% Mt[, f] + 0.5) / (sum(Mt[, f]) + 1)) - base)
+}
+pf_nm <- paste0("pf_", make.names(fams))
+
+forms <- list(
+  A = y ~ model,
+  B = y ~ model + n_req,
+  C = as.formula(paste("y ~ model +", paste(id_nm, collapse = " + "))),
+  D = as.formula(paste("y ~ model + log_words +", paste(id_nm, collapse = " + "))),
+  E = as.formula(paste("y ~ model +", paste(c(id_nm, pf_nm), collapse = " + ")))
+)
+
+set.seed(20261125)
+n_fold <- 5
+fold_prompt <- sample(rep(seq_len(n_fold), length.out = p))   # folds are whole prompts
+long$fold <- fold_prompt[pi_]
+
+# F uses exactly the same predictors as E, but fits a probability random forest.
+rf_vars <- c("model", id_nm, pf_nm)
+model_ids <- c(names(forms), "F")
+rf_mtry <- max(1L, floor(sqrt(length(rf_vars))))
+rf_trees <- 500L
+pred <- matrix(NA_real_, nrow(long), length(model_ids),
+               dimnames = list(NULL, model_ids))
+for (k in seq_len(n_fold)) {
+  tr <- long$fold != k
+  PF <- profile_feats(which(fold_prompt != k))
+  feat <- PF[mi, , drop = FALSE] * M[pi_, , drop = FALSE]     # profile counts only if the prompt has that family
+  colnames(feat) <- pf_nm
+  dk <- cbind(long, feat)
+  for (m in names(forms)) {
+    fit <- glm(forms[[m]], family = binomial, data = dk[tr, ])
+    pred[!tr, m] <- predict(fit, dk[!tr, ], type = "response")
+  }
+
+  # Random forest (binary classification with probability predictions).
+  # ranger supports model identity as a factor with 122 levels.
+  # Factor ordering is learned from training responses, never test responses.
+  rf_train <- dk[tr, c("y", rf_vars), drop = FALSE]
+  rf_train$y <- factor(rf_train$y, levels = c(0, 1))
+  rf_fit <- ranger::ranger(
+    y ~ ., data = rf_train,
+    probability = TRUE, num.trees = rf_trees,
+    mtry = rf_mtry, min.node.size = 10L,
+    replace = TRUE, sample.fraction = 1,
+    respect.unordered.factors = "order",
+    seed = 20261125L + k, num.threads = 2L
+  )
+  rf_test <- dk[!tr, rf_vars, drop = FALSE]
+  pred[!tr, "F"] <- predict(rf_fit, data = rf_test,
+                            num.threads = 2L)$predictions[, "1"]
+}
+stopifnot(all(is.finite(pred)), all(pred >= 0 & pred <= 1))
+
+auc <- function(pr, y) { r <- rank(pr); n1 <- sum(y); (sum(r[y == 1]) - n1 * (n1 + 1) / 2) / (n1 * (length(y) - n1)) }
+cv_metrics <- t(apply(pred, 2, function(pr) {
+  pr <- pmin(pmax(pr, 1e-6), 1 - 1e-6); y <- long$y
+  c(logloss = -mean(y * log(pr) + (1 - y) * log(1 - pr)),
+    brier = mean((y - pr)^2), auc = auc(pr, y),
+    r_prompt = cor(tapply(pr, pi_, mean), tapply(y, pi_, mean)))
+}))
+cv_metrics["A", "r_prompt"] <- NA   # baseline predicts the same rate for every prompt
+
+# full-data fit of model C for interpretable instruction effects (model-adjusted log-odds)
+fit_C <- glm(forms$C, family = binomial, data = long)
+coef_id <- coef(fit_C)[id_nm]; names(coef_id) <- ids
+```
+
+```{r cv-table}
+cv_tab <- data.frame(
+  Model = model_ids,
+  Predictors = c("model only (baseline)", "model + number of requirements",
+                 "model + instruction-type indicators", "C + log prompt length",
+                 "C + model-specific family profile",
+                 "Random forest (same predictors as E)"),
+  `Log loss` = sprintf("%.3f", cv_metrics[, "logloss"]),
+  Brier = sprintf("%.3f", cv_metrics[, "brier"]),
+  AUC = sprintf("%.3f", cv_metrics[, "auc"]),
+  `r (prompt level)` = ifelse(is.na(cv_metrics[, "r_prompt"]), "--", sprintf("%.2f", cv_metrics[, "r_prompt"])),
+  check.names = FALSE
+)
+tbl(cv_tab, row.names = FALSE, align = "llrrrr",
+    caption = paste0("Logistic regression (A--E) and random forest (F) for strict success, evaluated by ", n_fold,
+                     "-fold cross-validation in which whole prompts (with all ", n, " models' results) are held out. Lower log loss and Brier score are better. r (prompt level): correlation between predicted and observed pass rate of held-out prompts."))
+```
+
+To turn the descriptive patterns into a predictive statement, we fit logistic regressions for whether model $m$ passes prompt $j$:
+$$\text{logit}\,P(Y_{mj} = 1) = \alpha_m + \sum_{t} \beta_t\, \mathrm{I}[\text{prompt } j \text{ contains instruction } t] \;(+\ \text{other prompt features}).$$
+The model effect $\alpha_m$ captures overall ability; $\beta_t$ is the model-adjusted log-odds penalty for including instruction $t$. We compare five logistic specifications (A--E) and a probability random forest (F), using the **baseline A**, which predicts each model's overall success rate for every prompt. Following the project guidelines, prompts are assigned to `r n_fold` folds and **entire prompts are held out across all models**, so every prediction is for a prompt the fitted model has never seen.
+
+* Knowing only the **number of requirements** (B) already improves on the baseline (AUC `r sprintf("%.3f", cv_metrics["A","auc"])` to `r sprintf("%.3f", cv_metrics["B","auc"])`).
+* Knowing **which instruction types** a prompt contains (C) helps much more (AUC `r sprintf("%.3f", cv_metrics["C","auc"])`, log loss `r sprintf("%.3f", cv_metrics["C","logloss"])` vs. `r sprintf("%.3f", cv_metrics["A","logloss"])`); the predicted pass rate of a held-out prompt correlates `r sprintf("%.2f", cv_metrics["C","r_prompt"])` with the observed rate. Requirement *type* matters more than requirement *count*.
+* Adding **prompt length** (D) does not help (log loss `r sprintf("%.3f", cv_metrics["D","logloss"])`), so log prompt length adds little predictive value in this specification.
+* Adding each model's **own family profile** (E), estimated on the training prompts only, gives the following held-out predictions (log loss `r sprintf("%.3f", cv_metrics["E","logloss"])`, AUC `r sprintf("%.3f", cv_metrics["E","auc"])`). This is out-of-sample evidence for the strengths and weaknesses found in Sections 3--5: a model's relative weakness on, say, change_case prompts carries over to *new* change_case prompts rather than being noise.
+
+**Tree-based extension (F).** We fit a random forest classifier with the same predictors as E and the same held-out prompt folds. Each of the 500 trees is grown on a bootstrap sample of training observations, with a random subset of candidate predictors at each split. The minimum node size is 10 and mtry is `r rf_mtry`; these settings are fixed in advance rather than tuned on held-out outcomes. The forest can represent nonlinear effects and interactions without explicitly specifying them in the logistic equation. We use the `ranger` implementation because it handles the high-cardinality model identity factor. Its held-out AUC is `r sprintf("%.3f", cv_metrics["F","auc"])`, compared with `r sprintf("%.3f", cv_metrics["E","auc"])` for E; its log loss is `r sprintf("%.3f", cv_metrics["F","logloss"])` and its Brier score is `r sprintf("%.3f", cv_metrics["F","brier"])`. This compares the two fitted methods under the specified settings, not all possible tuned forests and logistic models. The validation concerns new prompts for the same language models, not unseen language models. Tree bootstrap samples are internal to the training fold; performance is evaluated only on entire held-out prompts, not out-of-bag rows.
+
+```{r fig-p8-tree, fig.width=7, fig.height=4, fig.cap="Held-out AUC for logistic regression models A--E and the random forest F. All models use the same prompt-level folds."}
+auc_vals <- cv_metrics[, "auc"]
+bp <- barplot(auc_vals, names.arg = model_ids, ylim = c(0, 1.06),
+              col = c(rep("#85ADC2", 4), "#245778", "#38856C"),
+              border = NA, ylab = "AUC", main = "Predictive Performance")
+text(bp, auc_vals + 0.025, labels = sprintf("%.3f", auc_vals), cex = 0.9)
+```
+
+In the full-data fit of model C, the largest model-adjusted penalties are for `r paste(sprintf("%s (log-odds %.1f)", names(sort(coef_id))[1:3], sort(coef_id)[1:3]), collapse = ", ")`, consistent with Figure 9. We do not report standard errors for these coefficients because the 122 results on the same prompt are strongly correlated, which makes ordinary GLM standard errors far too small; the cross-validated comparison above is our evidence instead.
+
+# Practical interpretation
+
+## Which model for which need?
+
+```{r recommend}
+open_pat <- "llama|qwen|gemma|mistral|mixtral|olmo|granite|deepseek|gpt-oss|glm|kimi|falcon|redpajama|marin"
+is_open <- grepl(open_pat, models)
+needs <- list(
+  list(need = "Satisfy every requirement (overall)", cols = rep(TRUE, p), pool = rep(TRUE, n)),
+  list(need = "Whole-response case (change_case)", cols = M[, "change_case"] == 1, pool = rep(TRUE, n)),
+  list(need = "Respond in a given language", cols = M[, "language"] == 1, pool = rep(TRUE, n)),
+  list(need = "Length limits (length_constraints)", cols = M[, "length_constraints"] == 1, pool = rep(TRUE, n)),
+  list(need = "Output format (detectable_format)", cols = M[, "detectable_format"] == 1, pool = rep(TRUE, n)),
+  list(need = "Include/avoid keywords (keywords)", cols = M[, "keywords"] == 1, pool = rep(TRUE, n)),
+  list(need = "Overall, open-weight models only", cols = rep(TRUE, p), pool = is_open)
+)
+rec_rows <- lapply(needs, function(nd) {
+  cols <- which(nd$cols); pool <- models[nd$pool]
+  r <- rowMeans(X[pool, cols, drop = FALSE])
+  o <- order(r, decreasing = TRUE)
+  # bootstrap: resample the prompts relevant to this need, count how often each model is best
+  wins <- table(factor(replicate(1000, {
+    cb <- cols[sample.int(length(cols), replace = TRUE)]
+    rb <- rowMeans(X[pool, cb, drop = FALSE]); top <- which(rb == max(rb)); pool[top[sample.int(length(top), 1)]]
+  }), levels = pool))
+  data.frame(Need = nd$need, Prompts = length(cols),
+             `First choice` = sprintf("%s (%s)", pool[o[1]], pct(r[o[1]], 0)),
+             `P(best)` = fmt2(wins[pool[o[1]]] / 1000),
+             `Next best` = sprintf("%s (%s); %s (%s)", pool[o[2]], pct(r[o[2]], 0), pool[o[3]], pct(r[o[3]], 0)),
+             check.names = FALSE)
+})
+rec_tab <- do.call(rbind, rec_rows)
+column_spec(column_spec(tbl(rec_tab, row.names = FALSE, align = "lrlrl",
+    caption = "Recommendations by instruction-following need. Success is on prompts containing that requirement type. P(best): share of 1000 bootstraps of the relevant prompts in which the first choice ranks first (ties broken at random)."),
+    1, width = "3.6cm"), 5, width = "5.6cm")
+```
+
+Table 10 turns the analysis into recommendations. `r leader` is the safest default whenever *all* requirements must hold, and it is also first or close to first for every individual need. The table is most useful for its second message: the choice of model matters most for **case and language requirements**. Many popular models in clusters `r paste(weak_cl, collapse = " and ")` (for example `r paste(head(ex_weak, 3), collapse = ", ")`) pass only `r pct(min(FR[models[cl %in% weak_cl], "change_case"]), 0)`--`r pct(max(FR[models[cl %in% weak_cl], "change_case"]), 0)` of change_case prompts, so for applications that must emit all-caps or all-lowercase text, or answer in a requested language, a model from cluster `r paste(c(1, strong_cl), collapse = " or ")` is a much better choice even if its overall rank is similar. For teams that need open weights, `r models[is_open][which.max(succ[is_open])]` is the strongest openly available model in this benchmark. (We classified models as open-weight from their names; this is our own labelling.) Where P(best) is well below 1, several models are effectively tied and other considerations (cost, latency, licence) should decide.
+
+## Illustrative prompts
+
+```{r examples}
+clean <- function(s, k = 230) {
+  s <- iconv(s, "UTF-8", "ASCII//TRANSLIT", sub = "?")
+  s <- gsub("\\s+", " ", s)
+  ifelse(nchar(s) > k, paste0(substr(s, 1, k), " ..."), s)
+}
+prompt_of <- function(it_id) meta$prompt[match(it_id, meta$item_id)]
+instr_of  <- function(it_id) paste(meta$instruction_id[meta$item_id == it_id], collapse = ", ")
+short_of  <- function(it_id) paste(sub(".*:", "", meta$instruction_id[meta$item_id == it_id]), collapse = ", ")
+weak_models <- models[cl %in% weak_cl]
+strong_models <- models[cl %in% c(1, strong_cl)]
+
+cc_items <- items[M[, "change_case"] == 1 & single]
+ex_case <- cc_items[which.max(colMeans(X[strong_models, cc_items]) - colMeans(X[weak_models, cc_items]))]
+ex_hard <- items[which.min(ps)]
+lead_fail <- items[X[leader, ] == 0]
+ex_lead <- lead_fail[which.max(colMeans(X[focus[-1], lead_fail, drop = FALSE]))]
+ex_easy <- items[single][which.max(ps[single])]
+
+ex_ids <- c(ex_easy, ex_case, ex_lead, ex_hard)
+ex_tab <- data.frame(
+  Case = c("Easy", "Case-sensitive", "Leader fails", "Hardest"),
+  Requirements = sapply(ex_ids, short_of),
+  Prompt = clean(sapply(ex_ids, prompt_of)),
+  `All (of 122)` = colSums(X[, ex_ids]),
+  `Top 15` = colSums(X[focus, ex_ids]),
+  Leader = ifelse(X[leader, ex_ids] == 1, "pass", "fail"),
+  check.names = FALSE, row.names = NULL
+)
+names(ex_tab)[5] <- paste("Top", n_focus)
+column_spec(column_spec(tbl(ex_tab, align = "lllrrl",
+    caption = "Illustrative prompts and how many models satisfied all their requirements (instruction names shortened; full names in the text). Prompts are truncated."),
+    2, width = "2.8cm"), 3, width = "7cm")
+ex_case_weak <- mean(X[weak_models, ex_case]); ex_case_strong <- mean(X[strong_models, ex_case])
+lead_fail_ids <- meta$instruction_id[meta$item_id == ex_lead]
+```
+
+The provided binary matrix and metadata contain prompts and pass/fail scores but not the actual response texts. To further investigate model failures, we extracted archived responses from OpenEval, selected ten pairs of successful and unsuccessful responses, and randomly sampled twenty failed responses for manual classification.
+
+* **Easy:** the best-passed single-requirement prompt is satisfied by `r sum(X[, ex_easy])` of `r n` models. Its requirement (`r instr_of(ex_easy)`) is a local, checkable feature of the response.
+* **Case-sensitive:** this single change_case prompt is passed by `r pct(ex_case_strong, 0)` of the models in cluster`r if (length(strong_cl)) "s" else ""` 1`r if (length(strong_cl)) paste0(" and ", paste(strong_cl, collapse = " and ")) else ""` but only `r pct(ex_case_weak, 0)` of those in clusters `r paste(weak_cl, collapse = " and ")`. This is the clearest example of the profile difference found by PCA and the GMM: one plausible failure mode, which the archived responses could confirm, is an otherwise good answer that slips back into normal capitalisation, which the strict checker counts as a failure.
+* **Leader fails:** even `r leader` fails `r sum(X[leader, ] == 0)` prompts. On this one (`r paste(lead_fail_ids, collapse = ", ")`), `r sum(X[focus[-1], ex_lead])` of the other `r n_focus - 1` top models succeed, so the leader is not uniformly best.
+* **Hardest:** only `r sum(X[, ex_hard])` of `r n` models (`r paste(models[X[, ex_hard] == 1], collapse = ", ")`) satisfy all requirements of this prompt (`r instr_of(ex_hard)`). It stacks three demanding requirements, including a letter-frequency constraint (one of the hardest types in Figure 9), and a single slip on any one of them fails the whole prompt.
+
+```{r resp-sample}
+# Response-level evidence. The sample of failures is drawn from the binary matrix itself (no response files needed);
+# the response texts used for the manual review are extracted in the Appendix.
+prefix <- "ifeval_20260421T021146Z_"
+cases <- data.frame(
+  family = c("change_case", "combination", "detectable_content", "detectable_format", "keywords",
+             "language", "length_constraints", "punctuation", "startend", "multiple_requirements"),
+  item_id = paste0(prefix, c(293, 429, 265, 245, 401, 239, 14, 502, 214, 220)),
+  successful = c("qwen-2.5-14b-instruct", rep("gpt-5.4-pro-2026-03-05", 8), "claude-3-5-sonnet-20240620"),
+  unsuccessful = c("gemma-2b-it", "gpt-5.3-chat-latest", "gemma-2-9b-it", "olmo-2-0325-32b-instruct",
+                   "olmoe-1b-7b-0125-instruct", "grok-3-beta", "qwen-3-80b-instruct", "gpt-4o-2024-11-20",
+                   "gemma-3-12b-it", "gpt-5.4-pro-2026-03-05"))
+cases$prompt <- meta$prompt[match(cases$item_id, meta$item_id)]
+cases$success_score <- X[cbind(match(cases$successful, models), match(cases$item_id, items))]
+cases$failure_score <- X[cbind(match(cases$unsuccessful, models), match(cases$item_id, items))]
+stopifnot(all(cases$success_score == 1), all(cases$failure_score == 0))
+
+# twenty randomly sampled failed (model, prompt) cells; fixed seed, isolated from the global random stream
+failed <- which(X == 0, arr.ind = TRUE)
+selected <- with_seed(4210, failed[sample(nrow(failed), 20), , drop = FALSE])
+failure_sample <- data.frame(model = models[selected[, 1]], item_id = items[selected[, 2]])
+failure_sample$prompt <- meta$prompt[match(failure_sample$item_id, meta$item_id)]
+
+# manual classification of the 20 sampled failures (one reader; labels recorded here)
+sample_ids <- c(269, 289, 48, 373, 434, 387, 494, 272, 349, 230,
+                366, 282, 89, 191, 109, 203, 144, 111, 423, 253)
+stopifnot(nrow(failure_sample) == 20,
+          all(sub(".*_", "", failure_sample$item_id) == as.character(sample_ids)))   # same sample as the reviewed responses
+failure_sample$failure_type <- rep("Constraint violation", 20)
+failure_sample$failure_type[c(8, 15)] <- "Unclear"
+failure_sample$failure_type[12] <- "Interrupted"
+failure_sample$notes <- c(
+  "Extra marker after JSON", "Extra text after required ending", "Below required word count",
+  "Missing paragraph divider", "Incorrect separator structure", "Uses forbidden keyword",
+  "Missing required divider", "No clear violation in visible text", "Too few uppercase words",
+  "Only two highlighted sections", "Does not repeat the prompt", "Unrelated dialogue and abrupt ending",
+  "Incorrect number and format of bullets", "Contains forbidden words", "Visible response appears lowercase",
+  "Too few occurrences of letter l", "Entire response not wrapped in quotes", "Length and highlighting violations",
+  "Extra marker after JSON", "Incorrect paragraph structure")
+failure_counts <- table(factor(failure_sample$failure_type,
+                               levels = c("Constraint violation", "Interrupted", "Rejected", "Unclear")))
+failure_summary <- data.frame(`Failure type` = names(failure_counts), Count = as.integer(failure_counts),
+                              Percentage = sprintf("%.0f%%", 100 * as.numeric(prop.table(failure_counts))),
+                              check.names = FALSE)
+```
+
+**Manual review of responses.** In `r failure_counts[["Constraint violation"]]` of the 20 randomly sampled failures (drawn from all `r format(sum(X == 0), big.mark = ",")` failed model--prompt results) the reviewed response visibly broke a stated constraint (typically an extra or missing marker, a wrong count, or a forbidden word); `r failure_counts[["Interrupted"]]` response was cut off or off-topic, and `r failure_counts[["Unclear"]]` showed no clear violation in the visible text, which may reflect a checker detail (Table 12). Table 13 shows four of the ten success/failure pairs. With twenty responses and one reader's labels these counts are illustrative, not population estimates.
+
+```{r resp-tables}
+tbl(failure_summary, row.names = FALSE, align = "lrr",
+    caption = "Manual classification of 20 randomly sampled failed responses.")
+selected_ids <- c(293, 245, 401, 220)
+case_table <- cases[match(selected_ids, as.numeric(sub(".*_", "", cases$item_id))), ]
+case_table <- data.frame(
+  Prompt = selected_ids,
+  Requirement = c("All lowercase", "Exactly three bullet points", "Elephant at least three times", "Multiple requirements"),
+  Successful = case_table$successful, Unsuccessful = case_table$unsuccessful,
+  Violation = c("Uses capital letters", "More than three bullet points", "Missing required keyword", "Missing postscript"))
+column_spec(column_spec(tbl(case_table, row.names = FALSE, align = "rllll",
+    caption = "Selected examples of successful and unsuccessful responses."), 3, width = "3cm"), 4, width = "3cm")
+```
+
+## Failure cases
+
+```{r qx-failures}
+label_one <- function(i) {
+  if (grepl("^change_case", i)) "A"
+  else if (i %in% c("keywords:frequency", "keywords:letter_frequency") || grepl("^length_constraints", i) ||
+           grepl("(number_bullet_lists|number_highlighted_sections|number_placeholders|number_paragraphs|number_sections)$", i)) "B"
+  else if (grepl("^(startend|combination)", i) ||
+           grepl("(json_format|postscript|title|multiple_sections|constrained_response)$", i)) "C"
+  else NA_character_
+}
+ins_of  <- split(meta$instruction_id, meta$item_id)[items]
+labs_of <- lapply(ins_of, function(ids_) { l <- unique(na.omit(vapply(ids_, label_one, ""))); if (length(l)) sort(l) else "D" })
+share_lab <- function(idx, L) mean(vapply(labs_of[idx], function(l) L %in% l, logical(1)))
+
+fail_leader <- which(X[leader, ] == 0)
+fail_major  <- which(colSums(X[focus, ] == 0) >= 8)
+leader_specific <- fail_leader[colSums(X[focus[-1], fail_leader, drop = FALSE]) >= 10]
+hard_set   <- which(colMeans(X[focus, ]) <= 1 / 3 + 1e-9)
+cwf_items  <- which(vapply(ins_of, function(v) "change_case:capital_word_frequency" %in% v, logical(1)))
+all_fail   <- which(colSums(X[focus, ]) == 0)
+is_hard    <- seq_along(items) %in% hard_set
+hard_share <- sapply(sort(unique(meta$instruction_id)), function(i) {
+  has <- vapply(ins_of, function(v) i %in% v, logical(1)); sum(has & is_hard) / sum(has)
+})
+hard_top   <- names(which.max(hard_share))
+hard_n     <- sum(vapply(ins_of, function(v) hard_top %in% v, logical(1)))
+
+```
+
+The provided data contain pass/fail outcomes but not the response texts, so the labels below (unlike the manual review above) describe what a prompt *requires*, not what a model wrote. Because the failure sets are small we label the full population rather than a random sample: (a) all `r length(fail_leader)` prompts that the leader fails (`r pct(length(fail_leader) / length(items))` of `r length(items)`), and (b) the `r length(fail_major)` prompts (`r pct(length(fail_major) / length(items))`) that at least 8 of the top `r n_focus` models fail. Each prompt receives one or more labels derived from its instruction identifiers: **A**, case control (any `change_case` instruction); **B**, exact counting (keyword or letter frequency, number of sentences, words or paragraphs, bullets, highlighted sections or placeholders); **C**, wrapping or boundary (start/end phrases, quotation, JSON, postscript, repeat-prompt, title or sections). The rule is reproducible but coarse, and the labels overlap.
+
+```{r qx-fail-table}
+qx_fail <- data.frame(
+  Prompt = as.integer(sub(".*_", "", items[fail_leader])),          # IFEval item number
+  Requirements = vapply(ins_of[fail_leader], function(v) paste(unique(sub(".*:", "", v)), collapse = "; "), ""),
+  `Passed by` = sprintf("%d / %d", colSums(X[focus, fail_leader, drop = FALSE]), colSums(X[, fail_leader, drop = FALSE])),
+  Labels = vapply(labs_of[fail_leader], paste, "", collapse = ", "),
+  check.names = FALSE, row.names = NULL)
+tbl(qx_fail, align = "llrl",
+    caption = paste0("The prompts the leader fails (IFEval item number). Passed by: top-", n_focus, " models (of ", n_focus,
+                     ") / all models (of ", n, "). Labels: A case control, B exact counting, C wrapping/boundary."))
+```
+
+Case control is over-represented among hard prompts: `r sum(vapply(labs_of[fail_leader], function(l) "A" %in% l, logical(1)))` of the `r length(fail_leader)` leader failures (`r pct(share_lab(fail_leader, "A"), 0)`) and `r sum(vapply(labs_of[fail_major], function(l) "A" %in% l, logical(1)))` of the `r length(fail_major)` majority-failure prompts (`r pct(share_lab(fail_major, "A"), 0)`) contain a case instruction, against `r pct(share_lab(seq_along(items), "A"), 0)` of all prompts. Exact counting is also somewhat over-represented (`r pct(share_lab(fail_leader, "B"), 0)` and `r pct(share_lab(fail_major, "B"), 0)` against `r pct(share_lab(seq_along(items), "B"), 0)`), whereas wrapping is not (`r pct(share_lab(fail_leader, "C"), 0)` and `r pct(share_lab(fail_major, "C"), 0)` against `r pct(share_lab(seq_along(items), "C"), 0)`). The instruction type most concentrated among the hard prompts is `r hard_top`: `r round(hard_share[hard_top] * hard_n)` of its `r hard_n` prompts are among the `r length(hard_set)` prompts that at most one third of the top `r n_focus` models pass, against at most `r pct(max(hard_share[names(hard_share) != hard_top]), 0)` for any other instruction type. `r if (length(all_fail) == 1) paste0("Prompt ", sub(".*_", "", items[all_fail]), " (", paste(unique(sub(".*:", "", ins_of[[all_fail]])), collapse = ", "), ") is failed by all ", n_focus, " top models and passed by only ", sum(X[, all_fail]), " of ", n, ". ") else ""`
+
+Of the leader's `r length(fail_leader)` failures, `r sum(fail_leader %in% fail_major)` are shared with at least 8 top-`r n_focus` models, so most of its errors are benchmark-hard prompts; `r length(leader_specific)` (items `r paste(sub(".*_", "", items[leader_specific]), collapse = ", ")`) are passed by at least 10 of the other `r n_focus - 1` top models and are specific to the leader (Table 14).
+
+**Plausible failure modes (unverified).** Capital-word counts may include one-letter words such as "I" or "A"; a JSON answer may fail if it is wrapped in markdown fences; and repeat-prompt prompts fail if anything precedes the verbatim copy. The manual review above (Table 12) read only twenty responses, so these remain hypotheses; the archived responses from OpenEval could confirm them.
+
+## Limits of these conclusions
+
+* **What is measured.** IFEval checks surface constraints with simple programs. Passing says nothing about whether the answer is correct, helpful or well written, and a model can fail on a checker technicality (e.g. one stray lowercase word in an all-caps response) while producing a good answer.
+* **Benchmark composition.** The family mix is unbalanced (`r max(fam_n)` detectable_format prompts vs. `r min(fam_n)` language prompts), so overall rankings weight some skills more than others, and family-level estimates for small families are imprecise. A different mix of requirements would change the overall ranking.
+* **Evaluation settings.** Every model was run once by OpenEval with fixed prompting and decoding settings. Different system prompts, temperatures, reasoning budgets (compare the `-thinking-10k` variants) or output-length limits could change results, and our intervals do not capture run-to-run randomness.
+* **Many comparisons.** With `r n` models, `r length(fams)` families and `r length(ids)` instruction types, some apparent differences will be chance findings. We used Holm correction (and Benjamini--Hochberg FDR control for the permutation tests) for the pre-specified leader comparisons and cross-validation for the predictive claims; the other model-by-family contrasts should be treated as hypotheses.
+* **Not causal.** Associations between requirement type or count and failure come from an observational benchmark whose prompts were not designed as a controlled experiment.
+* **Bootstrap and selection.** The bootstrap resamples prompts only; with one run per model, run-to-run randomness is not captured. Because the top models were selected from the same data, their observed rates and intervals are probably slightly optimistic.
+* **Permutation tests.** The tests treat prompts as exchangeable. Prompts that share templates or topics are likely dependent, which would make p-values too small. FDR control allows some false discoveries by design, so some of the flagged family-level weaknesses may not replicate; the cells are exploratory and the top 15 were chosen after seeing the data.
+* **Failure labels.** The instruction-based labels in Section 7.3 come from instruction identifiers without the response texts; categories overlap and the suggested failure mechanisms are hypotheses. The manual review covers only 20 randomly sampled failures and ten success/failure pairs, labelled by one reader.
+* **Random forest.** The forest uses fixed, untuned settings and is evaluated on held-out prompts for the same 122 models, so its comparison with the logistic models says nothing about unseen models or about other tuning choices.
+
+# Summary of findings
+
+* **Sample.** `r n` models x `r p` prompts with complete, paired coverage; strict prompt-level success is the outcome. Instruction-level outcomes are not available in the data.
+* **Overall reliability.** `r leader` is the most reliable model (`r pct(succ[leader])` strict success); it ranks first in `r pct(p_top1[leader], 0)` of bootstrap replicates and is significantly better than `r n_sig` of the `r length(others)` next-best models after Holm correction. A paired permutation test with FDR control agrees (`r sum(q_lead < 0.05)` of `r length(others)`), but among neighbouring models only `r sum(adj$q < 0.05)` of `r nrow(adj)` adjacent comparisons is significant, the median rank interval spans `r median(rank_w[1:n_focus])` positions, and the exact top-5 set is recovered in only `r pct(top5_exact, 0)` of bootstrap replicates: the order among the runners-up is largely undetermined.
+* **By instruction family.** Prompts with `r names(which.min(fam_mean))` instructions are hardest and prompts with `r names(which.max(fam_mean))` instructions easiest on average. The overall leader is best in `r n_lead` of `r length(fams)` families; where it is not, it trails the family winner by only `r paste(gap_prompts, collapse = " and ")` prompt(s).
+* **Structure.** PCA shows one dominant ability factor (`r pct(ve[1])` of variance) and a second factor that captures failures on case and language instructions. A GMM on the first `r d` PCs finds `r K` clusters that are not simply ability tiers (ARI with ability bins `r fmt2(ari_bins)`); most notably it isolates a large group of otherwise capable models with a severe change_case/language weakness. Clustering is moderately stable under prompt resampling (median ARI `r fmt2(median(stab, na.rm = TRUE))`).
+* **Prompt difficulty.** Success drops from `r pct(mean(s_one))` on one-requirement prompts to `r pct(mean(s_multi))` on multi-requirement prompts (average over models). Whole-response case and letter-frequency instructions are the hardest in isolation. In held-out-prompt cross-validation, instruction types predict failure much better than the number of requirements, and model-specific family profiles improve prediction further (AUC `r sprintf("%.3f", cv_metrics["A","auc"])` baseline, `r sprintf("%.3f", cv_metrics["C","auc"])` with types, `r sprintf("%.3f", cv_metrics["E","auc"])` with profiles). The random forest using the same predictors as E has held-out AUC `r sprintf("%.3f", cv_metrics["F","auc"])`.
+* **Recommendations.** `r leader` for strict compliance; for case or language requirements avoid the models in clusters `r paste(weak_cl, collapse = " and ")`; `r models[is_open][which.max(succ[is_open])]` is the strongest open-weight option.
+
+* **Failure cases.** Of the leader's `r length(fail_leader)` failed prompts, `r pct(share_lab(fail_leader, "A"), 0)` contain a case-control instruction (against `r pct(share_lab(seq_along(items), "A"), 0)` of all prompts); after FDR control, `r nrow(fam_sig)` of `r nrow(qx_fam)` model-by-family cells are significantly below the model's own average, `r sum(fam_sig$family == "change_case")` of them on change_case. A manual review of 20 randomly sampled failed responses found a visible constraint violation in `r failure_counts[["Constraint violation"]]` of them.
+
+**Limitations** are discussed in Section 7.4: single runs under fixed evaluation settings, surface-level checkers that do not measure answer quality, an unbalanced benchmark composition, many comparisons, and non-causal associations.
+
+\newpage
+
+# Appendix: reproducible code
+
+To reproduce the analysis, place this Rmd file and the two original CSV files in the same folder (or put the CSVs in a `data/` subfolder), and knit it (R `r getRversion()`; packages `ggplot2` `r packageVersion("ggplot2")`, `mclust` `r packageVersion("mclust")`, `knitr` `r packageVersion("knitr")`, `kableExtra`, `ggrepel`, `ranger` `r packageVersion("ranger")` and `scales`). Install them with `install.packages(c("ggplot2", "mclust", "knitr", "kableExtra", "ggrepel", "ranger", "scales"))`. All random seeds are fixed in the code (setup chunk, `with_seed()` calls, seed 4210 for the failure sample, and per-fold seeds for the random forest). The extraction of response texts for the manual review is optional: it runs only if the four IFEval response Parquet files (`ifeval-*.parquet`) are in the same folder and the `arrow`, `dplyr` and `jsonlite` packages are installed; it writes `response_cases.csv`, `random_failure_sample.csv` and `labeled_failure_sample.csv`. The manual failure classification itself does not depend on those files; its labels are recorded in the chunk `resp-sample`.
+
+```{r resp-text, eval=has_parquet}
+# Optional: extract the response texts behind Tables 12--13 from the OpenEval Parquet files.
+suppressPackageStartupMessages({ library(arrow); library(dplyr); library(jsonlite) })
+response_files <- list.files(pattern = "^ifeval-.*\\.parquet$", full.names = TRUE)
+responses <- open_dataset(response_files, format = "parquet")
+get_responses <- function(item, model) {
+  response_ids <- paste(item, model, "0", sep = "_")
+  out <- responses |> filter(response_id %in% response_ids) |> collect()
+  stopifnot(!anyDuplicated(out$response_id), all(response_ids %in% out$response_id))
+  out <- out[match(response_ids, out$response_id), ]
+  vapply(out$response_content, function(z) {
+    paste(vapply(z, function(s) fromJSON(s)$text, character(1)), collapse = "\n")
+  }, character(1))
+}
+cases$success_text <- get_responses(cases$item_id, cases$successful)
+cases$failure_text <- get_responses(cases$item_id, cases$unsuccessful)
+failure_sample$response <- get_responses(failure_sample$item_id, failure_sample$model)
+write.csv(cases, "response_cases.csv", row.names = FALSE)
+write.csv(failure_sample[, c("model", "item_id", "prompt", "response")], "random_failure_sample.csv", row.names = FALSE)
+write.csv(failure_sample, "labeled_failure_sample.csv", row.names = FALSE)
+```
+
+
+```{r ref.label=knitr::all_labels(), echo=TRUE, eval=FALSE}
+```
